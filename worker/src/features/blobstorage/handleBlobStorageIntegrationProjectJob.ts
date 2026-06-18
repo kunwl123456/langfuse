@@ -47,8 +47,13 @@ import {
   isEnrichedBlobExportAvailable,
   isEnrichedBlobExportSource,
   resolveBlobExportTuning,
+  DEFAULT_BLOB_EXPORT_PART_SIZE_BYTES,
+  type ResolvedBlobExportTuning,
 } from "@langfuse/shared";
 import { decrypt } from "@langfuse/shared/encryption";
+// Upload concurrency/attempts defaults live in the shared env (read by
+// StorageService); source them here so the resolver, span, and log agree.
+import { env as sharedEnv } from "@langfuse/shared/src/env";
 import { randomUUID } from "crypto";
 import { SpanKind } from "@opentelemetry/api";
 import { env, v4AllowPreviewOptIn } from "../../env";
@@ -61,10 +66,15 @@ export async function* enrichObservationStream(
   modelIdField: string,
   convertLatencyToSeconds: boolean,
   fieldGroups?: ObservationFieldGroupFull[],
+  skipEnrichment: boolean = false,
 ): AsyncGenerator<Record<string, unknown>> {
   const { getModel } = createModelCache(projectId);
 
-  const includeModelId = !fieldGroups || fieldGroups.includes("model");
+  // Only the per-row model-price lookup is skipped when skipEnrichment is true;
+  // latency conversion and metadata-map cleanup below always run, so output is
+  // byte-for-byte unchanged when the flag is off.
+  const includeModelId =
+    !skipEnrichment && (!fieldGroups || fieldGroups.includes("model"));
 
   for await (const row of stream) {
     const enriched: Record<string, unknown> = { ...row };
@@ -320,7 +330,7 @@ const processBlobStorageExport = async (config: {
   compressed: boolean;
   convertV4LatencyToSeconds: boolean;
   exportFieldGroups?: ObservationFieldGroupFull[];
-  rawPassthrough: boolean;
+  tuning: ResolvedBlobExportTuning;
   bullmqJobId: string | undefined;
   bullmqAttemptsMade: number;
 }) => {
@@ -370,6 +380,28 @@ const processBlobStorageExport = async (config: {
       span.setAttribute("job.attemptsMade", config.bullmqAttemptsMade);
       span.setAttribute("host.name", WORKER_HOST_ID);
 
+      // Resolved per-project tuning (after clamp/fallback) for correlation.
+      span.setAttribute(
+        "blob.config.partSizeBytes",
+        config.tuning.partSizeBytes,
+      );
+      span.setAttribute(
+        "blob.config.maxConcurrentParts",
+        config.tuning.maxConcurrentParts,
+      );
+      span.setAttribute(
+        "blob.config.maxPartAttempts",
+        config.tuning.maxPartAttempts,
+      );
+      span.setAttribute(
+        "blob.config.skipEnrichment",
+        config.tuning.skipEnrichment,
+      );
+      span.setAttribute(
+        "blob.config.rawPassthrough",
+        config.tuning.rawPassthrough,
+      );
+
       // Event-loop delay during the stream: if it spikes, lock renewal can't
       // fire and the job re-enqueues as stalled (LFE-10063). Torn down below.
       const eventLoopDelay = monitorEventLoopDelay({ resolution: 20 });
@@ -413,7 +445,7 @@ const processBlobStorageExport = async (config: {
         // select the path per table (scores/traces always use the standard path,
         // so per-table fallback is expected and not worth a warning).
         const passthroughEligible =
-          config.rawPassthrough &&
+          config.tuning.rawPassthrough &&
           config.fileType === BlobStorageIntegrationFileType.JSONL &&
           (config.table === "observations" ||
             config.table === "observations_v2");
@@ -496,6 +528,7 @@ const processBlobStorageExport = async (config: {
                 "model_id",
                 false, // v3 query already returns latency in seconds
                 exportFieldGroups,
+                config.tuning.skipEnrichment,
               );
               break;
             case "scores":
@@ -517,6 +550,7 @@ const processBlobStorageExport = async (config: {
                 "model_id",
                 config.convertV4LatencyToSeconds,
                 exportFieldGroups,
+                config.tuning.skipEnrichment,
               );
               break;
             default:
@@ -543,10 +577,15 @@ const processBlobStorageExport = async (config: {
               );
         }
 
-        // Upload the file to cloud storage
-        // For CSV exports, use larger part size to handle big files
-        // 100 MB parts support files up to ~1 TB (100 MB × 10,000 AWS limit)
-        // This prevents hitting AWS's 10,000 part limit on large exports
+        // Upload the file to cloud storage. Part size + concurrency + attempts
+        // come from the resolved per-project tuning (clamped, env defaults when
+        // absent). uploadStats is a mutable sink the uploader fills live, so the
+        // counts land on the span even when the upload throws.
+        const uploadStats = {
+          partsUploaded: 0,
+          partRetries: 0,
+          partFailures: 0,
+        };
         let uploadStartMs: number | undefined;
         try {
           uploadStartMs = performance.now();
@@ -555,7 +594,10 @@ const processBlobStorageExport = async (config: {
             fileName: filePath,
             fileType: uploadContentType,
             data: fileStream,
-            partSizeBytes: 100 * 1024 * 1024, // 100 MB part size
+            partSizeBytes: config.tuning.partSizeBytes,
+            maxConcurrentParts: config.tuning.maxConcurrentParts,
+            maxPartAttempts: config.tuning.maxPartAttempts,
+            stats: uploadStats,
           });
 
           // Passthrough skips parse-time exception detection, so confirm the
@@ -588,7 +630,10 @@ const processBlobStorageExport = async (config: {
               `jobId=${config.bullmqJobId} attemptsMade=${config.bullmqAttemptsMade} host=${WORKER_HOST_ID} ` +
               `path=${passthroughEligible ? "passthrough" : "standard"} ` +
               `rows=${rows} sourceWaitMs=${Math.round(sourceStats.sourceWaitMs)} ` +
-              `serializedBytes=${serializedCounter.bytes} uploadDurationMs=${Math.round(performance.now() - uploadStartMs)}`,
+              `serializedBytes=${serializedCounter.bytes} uploadDurationMs=${Math.round(performance.now() - uploadStartMs)} ` +
+              `partSizeBytes=${config.tuning.partSizeBytes} maxConcurrentParts=${config.tuning.maxConcurrentParts} ` +
+              `maxPartAttempts=${config.tuning.maxPartAttempts} skipEnrichment=${config.tuning.skipEnrichment} ` +
+              `uploadParts=${uploadStats.partsUploaded} uploadRetries=${uploadStats.partRetries} uploadFailures=${uploadStats.partFailures}`,
           );
         } finally {
           // Omit blob.rows on the passthrough path when the count is unknown
@@ -618,6 +663,9 @@ const processBlobStorageExport = async (config: {
           if (compressedCounter) {
             span.setAttribute("blob.compressedBytes", compressedCounter.bytes);
           }
+          span.setAttribute("blob.upload.parts", uploadStats.partsUploaded);
+          span.setAttribute("blob.upload.retries", uploadStats.partRetries);
+          span.setAttribute("blob.upload.failures", uploadStats.partFailures);
         }
       } catch (error) {
         logger.error(
@@ -772,9 +820,14 @@ export const handleBlobStorageIntegrationProjectJob = async (
       blobStorageIntegration.createdAt >= new Date("2026-04-01T00:00:00Z");
 
     // Per-project export tuning (set via DB directly; no UI/tRPC write path).
-    // Malformed/absent column resolves to defaults — never throws.
+    // Malformed/absent column resolves to defaults — never throws. Numeric
+    // upload knobs fall back to the env/100 MB defaults StorageService uses.
     const { resolved: exportTuning, warnings: exportTuningWarnings } =
-      resolveBlobExportTuning(blobStorageIntegration.exportTuning);
+      resolveBlobExportTuning(blobStorageIntegration.exportTuning, {
+        partSizeBytes: DEFAULT_BLOB_EXPORT_PART_SIZE_BYTES,
+        maxConcurrentParts: sharedEnv.LANGFUSE_S3_UPLOAD_MAX_CONCURRENT_PARTS,
+        maxPartAttempts: sharedEnv.LANGFUSE_S3_UPLOAD_MAX_PART_ATTEMPTS,
+      });
     for (const warning of exportTuningWarnings) {
       logger.warn(
         `[BLOB INTEGRATION] exportTuning for project ${projectId}: ${warning}`,
@@ -800,7 +853,7 @@ export const handleBlobStorageIntegrationProjectJob = async (
       convertV4LatencyToSeconds,
       exportFieldGroups:
         blobStorageIntegration.exportFieldGroups as ObservationFieldGroupFull[],
-      rawPassthrough: exportTuning.rawPassthrough,
+      tuning: exportTuning,
       bullmqJobId: job.id,
       bullmqAttemptsMade: job.attemptsMade,
     };
