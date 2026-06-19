@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { InAppAgentWindowMessage } from "../InAppAgentWindow";
+import type { InAppAgentPendingToolApproval } from "../InAppAiAgentProvider";
 import type {
   InAppAgentMessageContent,
   InAppAgentToolCallContent,
@@ -69,10 +70,12 @@ export function getDrawerMessages({
   error,
   isRunning,
   messages,
+  pendingToolApprovals = [],
 }: {
   error: unknown;
   isRunning: boolean;
   messages: unknown;
+  pendingToolApprovals?: readonly InAppAgentPendingToolApproval[];
 }): InAppAgentWindowMessage[] {
   const parsedMessages = z.array(AgUiMessageSchema).parse(messages);
   const toolResults = getToolResultsByToolCallId(parsedMessages);
@@ -258,6 +261,27 @@ export function getDrawerMessages({
 
   flushPendingTools();
 
+  for (const approval of pendingToolApprovals) {
+    mappedMessages.push({
+      id: `tool-approval-${approval.id}`,
+      role: "assistant",
+      content: {
+        type: "toolGroup",
+        tools: [
+          {
+            type: "tool",
+            name: approval.approvalRequest.toolName,
+            args: stringifyToolArgs(approval.approvalRequest.args),
+            approval: {
+              id: approval.id,
+              status: approval.status,
+            },
+          },
+        ],
+      },
+    });
+  }
+
   const latestUserMessageIndex = mappedMessages.findLastIndex(
     (message) => message.role === "user",
   );
@@ -305,6 +329,18 @@ export function getDrawerMessages({
   }
 
   return mappedMessages;
+}
+
+function stringifyToolArgs(args: unknown) {
+  if (typeof args === "string") {
+    return args;
+  }
+
+  try {
+    return JSON.stringify(args ?? {});
+  } catch {
+    return "{}";
+  }
 }
 
 function getToolResultsByToolCallId(messages: readonly AgUiMessage[]) {

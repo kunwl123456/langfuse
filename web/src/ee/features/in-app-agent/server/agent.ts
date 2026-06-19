@@ -12,16 +12,21 @@ import type { Langfuse } from "langfuse";
 import {
   type AgUiEvent,
   type AgUiRunAgentInput,
+  type ResumeForwardedProps,
 } from "@/src/ee/features/in-app-agent/schema";
 import type {
   InAppAgentPromptMetadata,
   InAppAgentTracingConfig,
 } from "@/src/ee/features/in-app-agent/server/instrumentation";
 import { createInAppAgentInstrumentation } from "@/src/ee/features/in-app-agent/server/instrumentation";
-import { createRedirectActionTool } from "@/src/ee/features/in-app-agent/server/tools";
+import {
+  createRedirectActionTool,
+  withInAppAgentToolApproval,
+} from "@/src/ee/features/in-app-agent/server/tools";
 import { DEFAULT_SIDEBAR_HIDDEN_ENVIRONMENTS } from "@/src/features/filters/constants/internal-environments";
 import { logger } from "@langfuse/shared/src/server";
 import { IN_APP_AGENT_REDIRECT_TOOL_NAME } from "@/src/ee/features/in-app-agent/constants";
+import { IN_APP_AGENT_MCP_RUN_SECRET_HEADER } from "@/src/features/mcp/constants";
 
 const ASSISTANT_TITLE = "Langfuse Assistant";
 const IN_APP_AGENT_SYSTEM_PROMPT_NAME = "in-app-agent-system-prompt";
@@ -32,8 +37,8 @@ const LOCAL_IN_APP_AGENT_SYSTEM_PROMPT_DIR = path.join(
 const MAX_AGENT_STEPS = 10;
 const LANGFUSE_DOCS_MCP_URL = "https://langfuse.com/api/mcp";
 
-// Since the agent only has read only permissions, we can safely include the current screen context in the system prompt without risking sensitive information being leaked through tool calls.
-// The moment we allow write actions or network access in the agent, this needs to be sanitized.
+// Screen context is included as data only. Tool execution safety is enforced by
+// deterministic in-app tool approval below, not by model instructions.
 // TODO: LFE-10246
 function formatScreenContext(context: AgUiRunAgentInput["context"]): string {
   if (context.length === 0) {
@@ -65,6 +70,7 @@ type CreateAgUiStreamOptions = {
     url: string;
     publicKey: string;
     secretKey: string;
+    runSecret: string;
   };
   redirectAction: {
     projectId: string;
@@ -340,95 +346,97 @@ export async function createAgUiStream(params: {
           cleanupAdapter = cleanup;
           interruptAdapter = interrupt;
 
-          subscription = adapter.run(params.input).subscribe({
-            next(event) {
-              if (ending || closed) {
-                return;
-              }
-
-              if (params.signal.aborted) {
-                abortStream();
-                return;
-              }
-
-              const agUiEvents = normalizeAdapterEvent(
-                event satisfies AgUiEvent,
-                params.input,
-              );
-
-              instrumentation?.recordEvents(agUiEvents);
-
-              for (const agUiEvent of agUiEvents) {
-                if (
-                  agUiEvent.type === EventType.RUN_ERROR &&
-                  streamedRunError === null
-                ) {
-                  streamedRunError = getRunErrorMessage(agUiEvent);
+          subscription = adapter
+            .run(toMastraAgentInput(params.input))
+            .subscribe({
+              next(event) {
+                if (ending || closed) {
+                  return;
                 }
 
-                enqueueEvent(
-                  agUiEvent,
-                  agUiEvent.type === EventType.RUN_ERROR
-                    ? handleStreamedRunError
-                    : undefined,
+                if (params.signal.aborted) {
+                  abortStream();
+                  return;
+                }
+
+                const agUiEvents = normalizeAdapterEvent(
+                  event satisfies AgUiEvent,
+                  params.input,
                 );
-              }
-            },
-            error(error) {
-              if (ending || closed) {
-                return;
-              }
 
-              if (params.signal.aborted) {
-                abortStream();
-                return;
-              }
+                instrumentation?.recordEvents(agUiEvents);
 
-              if (streamedRunError !== null) {
-                closeController(() => {
-                  instrumentation?.flush();
-                  return handleStreamedRunError();
+                for (const agUiEvent of agUiEvents) {
+                  if (
+                    agUiEvent.type === EventType.RUN_ERROR &&
+                    streamedRunError === null
+                  ) {
+                    streamedRunError = getRunErrorMessage(agUiEvent);
+                  }
+
+                  enqueueEvent(
+                    agUiEvent,
+                    agUiEvent.type === EventType.RUN_ERROR
+                      ? handleStreamedRunError
+                      : undefined,
+                  );
+                }
+              },
+              error(error) {
+                if (ending || closed) {
+                  return;
+                }
+
+                if (params.signal.aborted) {
+                  abortStream();
+                  return;
+                }
+
+                if (streamedRunError !== null) {
+                  closeController(() => {
+                    instrumentation?.flush();
+                    return handleStreamedRunError();
+                  });
+                  return;
+                }
+
+                logger.error("Error in agent execution", {
+                  error,
+                  runId: params.input.runId,
+                  threadId: params.input.threadId,
                 });
-                return;
-              }
 
-              logger.error("Error in agent execution", {
-                error,
-                runId: params.input.runId,
-                threadId: params.input.threadId,
-              });
+                const runErrorEvent = createRunErrorEvent(params.input, error);
+                instrumentation?.recordEvents([runErrorEvent]);
+                enqueueEvent(runErrorEvent, () =>
+                  params.options.onError?.(error),
+                );
+                closeController(() => instrumentation?.flush());
+              },
+              complete() {
+                if (ending || closed) {
+                  return;
+                }
 
-              const runErrorEvent = createRunErrorEvent(params.input, error);
-              instrumentation?.recordEvents([runErrorEvent]);
-              enqueueEvent(runErrorEvent, () =>
-                params.options.onError?.(error),
-              );
-              closeController(() => instrumentation?.flush());
-            },
-            complete() {
-              if (ending || closed) {
-                return;
-              }
+                if (params.signal.aborted) {
+                  abortStream();
+                  return;
+                }
 
-              if (params.signal.aborted) {
-                abortStream();
-                return;
-              }
-
-              closeController(
-                streamedRunError === null
-                  ? () => {
-                      instrumentation?.end({});
-                      instrumentation?.flush();
-                      return params.options.onComplete?.();
-                    }
-                  : () => {
-                      instrumentation?.flush();
-                      return handleStreamedRunError();
-                    },
-              );
-            },
-          });
+                closeController(
+                  streamedRunError === null
+                    ? () => {
+                        instrumentation?.end({});
+                        instrumentation?.flush();
+                        return params.options.onComplete?.();
+                      }
+                    : () => {
+                        instrumentation?.flush();
+                        return handleStreamedRunError();
+                      },
+                );
+              },
+            });
         })
         .catch((error) => {
           if (ending || closed) {
@@ -487,6 +495,31 @@ export async function createAgUiStream(params: {
   });
 }
 
+function toMastraAgentInput(input: AgUiRunAgentInput): AgUiRunAgentInput {
+  const forwardedProps = input.forwardedProps as
+    | ResumeForwardedProps
+    | undefined;
+
+  if (!forwardedProps?.command?.resume) {
+    return input;
+  }
+
+  return {
+    ...input,
+    forwardedProps: {
+      command: {
+        resume: {
+          approved: forwardedProps.command.resume.approved,
+          interruptEvent: {
+            ...forwardedProps.command.resume.approvalRequest,
+            type: "mastra_suspend",
+          },
+        },
+      },
+    },
+  };
+}
+
 async function createMastraAdapter(params: {
   input: AgUiRunAgentInput;
   signal: AbortSignal;
@@ -512,6 +545,8 @@ async function createMastraAdapter(params: {
         requestInit: {
           headers: {
             Authorization: params.langfuseMcpAuthHeader,
+            [IN_APP_AGENT_MCP_RUN_SECRET_HEADER]:
+              params.options.langfuseMcp.runSecret,
           },
         },
       },
@@ -536,14 +571,14 @@ async function createMastraAdapter(params: {
       });
     }
 
-    const tools = {
+    const tools = withInAppAgentToolApproval({
       ...prefixToolsetTools("langfuse", toolsets.langfuse),
       ...prefixToolsetTools("langfuseDocs", toolsets.langfuseDocs),
       [IN_APP_AGENT_REDIRECT_TOOL_NAME]: createRedirectActionTool({
         projectId: params.options.redirectAction.projectId,
         isV4Enabled: params.options.redirectAction.isV4Enabled,
       }),
-    };
+    });
 
     const agent = new Agent({
       id: "langfuse-in-app-assistant",

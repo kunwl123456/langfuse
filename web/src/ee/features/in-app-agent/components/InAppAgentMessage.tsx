@@ -72,6 +72,10 @@ export type InAppAgentToolCallContent = {
   args: string;
   result?: string;
   error?: string;
+  approval?: {
+    id: string;
+    status: "pending" | "submitting";
+  };
 };
 
 const parseAbsoluteUrl = (href: string): URL | null => {
@@ -152,6 +156,8 @@ export type InAppAgentMessageProps = {
     value: InAppAgentMessageFeedbackValue | null;
     comment?: string | null;
   }) => Promise<void>;
+  onApproveToolCall?: (approvalId: string) => Promise<void>;
+  onRejectToolCall?: (approvalId: string) => Promise<void>;
 };
 
 export function InAppAgentMessage({
@@ -161,6 +167,8 @@ export function InAppAgentMessage({
   isFeedbackDisabled = false,
   windowZIndex,
   onSubmitFeedback,
+  onApproveToolCall,
+  onRejectToolCall,
 }: InAppAgentMessageProps) {
   if (content.type === "redirectAction") {
     return <RedirectActionButton content={content} isCompact={isCompact} />;
@@ -180,6 +188,8 @@ export function InAppAgentMessage({
           tools={content.tools}
           isLoading={content.isLoading}
           isCompact={isCompact}
+          onApproveToolCall={onApproveToolCall}
+          onRejectToolCall={onRejectToolCall}
         />
       </div>
     );
@@ -198,6 +208,35 @@ export function InAppAgentMessage({
   }
 
   return <MessageCard role={role} content={content} isCompact={isCompact} />;
+}
+
+export function InAppAgentToolCallCard({
+  tool,
+  isCompact = false,
+  onApproveToolCall,
+  onRejectToolCall,
+}: {
+  tool: InAppAgentToolCallContent;
+  isCompact?: boolean;
+  onApproveToolCall?: (approvalId: string) => Promise<void>;
+  onRejectToolCall?: (approvalId: string) => Promise<void>;
+}) {
+  return (
+    <div
+      className={cn(
+        "bg-card dark:bg-header text-foreground border-border rounded-2xl border shadow-xs",
+        isCompact
+          ? "rounded-xl px-2.5 py-2 text-[0.775rem]"
+          : "px-3 py-2.5 text-sm",
+      )}
+    >
+      <ToolCallDetails
+        tool={tool}
+        onApproveToolCall={onApproveToolCall}
+        onRejectToolCall={onRejectToolCall}
+      />
+    </div>
+  );
 }
 
 const MessageCard = forwardRef<
@@ -618,18 +657,32 @@ function ToolCallGroup({
   tools,
   isLoading = false,
   isCompact = false,
+  onApproveToolCall,
+  onRejectToolCall,
 }: {
   tools: InAppAgentToolCallContent[];
   isLoading?: boolean;
   isCompact?: boolean;
+  onApproveToolCall?: (approvalId: string) => Promise<void>;
+  onRejectToolCall?: (approvalId: string) => Promise<void>;
 }) {
-  const label = `${isLoading ? "Calling" : "Called"} ${tools.length} ${tools.length === 1 ? "tool" : "tools"}`;
+  const hasApproval = tools.some((tool) => tool.approval);
+  const label = hasApproval
+    ? tools.length === 1
+      ? "Approval required"
+      : `${tools.length} approvals required`
+    : `${isLoading ? "Calling" : "Called"} ${tools.length} ${
+        tools.length === 1 ? "tool" : "tools"
+      }`;
 
   const paddingX = cn(isCompact ? "px-2.5" : "px-3");
   const iconSize = isCompact ? "size-3" : "size-4";
 
   return (
-    <details className="group/tool-group min-w-0">
+    <details
+      className="group/tool-group min-w-0"
+      open={hasApproval || undefined}
+    >
       <summary
         className={cn(
           "flex cursor-pointer list-none items-center gap-2 text-xs leading-none font-medium [&::-webkit-details-marker]:hidden",
@@ -659,7 +712,11 @@ function ToolCallGroup({
       >
         {tools.map((tool, index) => (
           <div key={`${tool.name}-${index}`} className="rounded-lg">
-            <ToolCallDetails tool={tool} />
+            <ToolCallDetails
+              tool={tool}
+              onApproveToolCall={onApproveToolCall}
+              onRejectToolCall={onRejectToolCall}
+            />
           </div>
         ))}
       </div>
@@ -667,14 +724,27 @@ function ToolCallGroup({
   );
 }
 
-function ToolCallDetails({ tool }: { tool: InAppAgentToolCallContent }) {
+function ToolCallDetails({
+  tool,
+  onApproveToolCall,
+  onRejectToolCall,
+}: {
+  tool: InAppAgentToolCallContent;
+  onApproveToolCall?: (approvalId: string) => Promise<void>;
+  onRejectToolCall?: (approvalId: string) => Promise<void>;
+}) {
   const resultLabel = tool.error ? "Error" : "Result";
+  const approval = tool.approval;
+  const isApprovalPending = approval?.status === "pending";
+  const isApprovalSubmitting = approval?.status === "submitting";
 
   return (
-    <details className="group/tool min-w-0">
+    <details className="group/tool min-w-0" open={approval ? true : undefined}>
       <summary className="flex cursor-pointer list-none items-center gap-2 text-xs leading-none font-medium [&::-webkit-details-marker]:hidden">
         <Wrench className="text-muted-foreground h-3.5 w-3.5 shrink-0" />
-        <span className="min-w-0 flex-1 truncate py-0.5">Used {tool.name}</span>
+        <span className="min-w-0 flex-1 truncate py-0.5">
+          {tool.approval ? `Approve ${tool.name}?` : `Used ${tool.name}`}
+        </span>
         <span className="text-muted-foreground text-xs group-open/tool:hidden">
           Show
         </span>
@@ -690,6 +760,42 @@ function ToolCallDetails({ tool }: { tool: InAppAgentToolCallContent }) {
             value={tool.error ?? tool.result ?? ""}
             isError={Boolean(tool.error)}
           />
+        ) : null}
+        {approval ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              className="h-7"
+              disabled={isApprovalSubmitting || !onApproveToolCall}
+              onClick={() => {
+                if (isApprovalPending) {
+                  onApproveToolCall?.(approval.id).catch(() => undefined);
+                }
+              }}
+            >
+              {isApprovalSubmitting ? (
+                <Loader2 className="mr-1 size-3 animate-spin" />
+              ) : (
+                <Check className="mr-1 size-3" />
+              )}
+              Confirm
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7"
+              disabled={isApprovalSubmitting || !onRejectToolCall}
+              onClick={() => {
+                if (isApprovalPending) {
+                  onRejectToolCall?.(approval.id).catch(() => undefined);
+                }
+              }}
+            >
+              Reject
+            </Button>
+          </div>
         ) : null}
       </div>
     </details>

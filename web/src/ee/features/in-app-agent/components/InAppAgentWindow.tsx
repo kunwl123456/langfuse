@@ -27,8 +27,10 @@ import {
 import { cn } from "@/src/utils/tailwind";
 import {
   InAppAgentMessage,
+  InAppAgentToolCallCard,
   type InAppAgentMessageContent,
   type InAppAgentMessageRole,
+  type InAppAgentToolCallContent,
 } from "./InAppAgentMessage";
 import type { InAppAgentMessageFeedbackValue } from "@/src/ee/features/in-app-agent/schema";
 
@@ -96,6 +98,8 @@ export type InAppAgentWindowProps = {
   onExpandedChange: (isExpanded: boolean) => void;
   onLoadMoreConversations: () => void;
   onNewConversation: () => void;
+  onApproveToolCall: (approvalId: string) => Promise<void>;
+  onRejectToolCall: (approvalId: string) => Promise<void>;
   onSelectConversation: (conversationId: string) => void;
   onSubmit: (input: string) => boolean | Promise<boolean>;
   onSubmitFeedback: (params: {
@@ -121,6 +125,8 @@ export function InAppAgentWindow(props: InAppAgentWindowProps) {
     onExpandedChange,
     onLoadMoreConversations,
     onNewConversation,
+    onApproveToolCall,
+    onRejectToolCall,
     onSelectConversation,
     onSubmit,
     onSubmitFeedback,
@@ -133,6 +139,34 @@ export function InAppAgentWindow(props: InAppAgentWindowProps) {
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const [input, setInput] = useState("");
   const hasUserMessage = messages.some((message) => message.role === "user");
+  const pendingToolCalls = messages.flatMap((message) =>
+    message.content.type === "toolGroup"
+      ? message.content.tools.filter((tool) => tool.approval)
+      : [],
+  );
+  const visibleMessages = messages
+    .map((message) => {
+      if (message.content.type !== "toolGroup") {
+        return message;
+      }
+
+      const visibleTools = message.content.tools.filter(
+        (tool) => !tool.approval,
+      );
+
+      if (visibleTools.length === 0) {
+        return null;
+      }
+
+      return {
+        ...message,
+        content: {
+          ...message.content,
+          tools: visibleTools,
+        },
+      } satisfies InAppAgentWindowMessage;
+    })
+    .filter((message): message is InAppAgentWindowMessage => message !== null);
 
   const submitInput = (content: string) => {
     const trimmedContent = content.trim();
@@ -390,20 +424,20 @@ export function InAppAgentWindow(props: InAppAgentWindowProps) {
             ) : null}
 
             <ol className="flex w-full flex-col gap-3 pb-4">
-              {messages.map((message, index) => {
+              {visibleMessages.map((message, index) => {
                 const hasFullWidthContent =
                   message.content.type === "toolGroup" ||
                   message.content.type === "redirectAction";
 
-                const nextUserMessageIndex = messages.findIndex(
+                const nextUserMessageIndex = visibleMessages.findIndex(
                   (nextMessage, nextIndex) =>
                     nextIndex > index && nextMessage.role === "user",
                 );
                 const nextTurnStartIndex =
                   nextUserMessageIndex === -1
-                    ? messages.length
+                    ? visibleMessages.length
                     : nextUserMessageIndex;
-                const isLastMessageOfTurn = messages
+                const isLastMessageOfTurn = visibleMessages
                   .slice(index + 1, nextTurnStartIndex)
                   .every((nextMessage) => nextMessage.role !== "assistant");
                 const feedbackRunId =
@@ -428,6 +462,8 @@ export function InAppAgentWindow(props: InAppAgentWindowProps) {
                       isCompact={!isExpanded}
                       isFeedbackDisabled={isInputDisabled}
                       windowZIndex={zIndex}
+                      onApproveToolCall={onApproveToolCall}
+                      onRejectToolCall={onRejectToolCall}
                       onSubmitFeedback={
                         feedbackRunId
                           ? (params) =>
@@ -464,6 +500,14 @@ export function InAppAgentWindow(props: InAppAgentWindowProps) {
             !isExpanded && hasUserMessage && "border-t",
           )}
         >
+          {pendingToolCalls.length > 0 ? (
+            <PendingToolApprovals
+              tools={pendingToolCalls}
+              isExpanded={isExpanded}
+              onApproveToolCall={onApproveToolCall}
+              onRejectToolCall={onRejectToolCall}
+            />
+          ) : null}
           <form
             className={cn(
               "relative flex w-full items-end gap-2 rounded-md",
@@ -537,5 +581,36 @@ export function InAppAgentWindow(props: InAppAgentWindowProps) {
         </div>
       </div>
     </section>
+  );
+}
+
+function PendingToolApprovals({
+  tools,
+  isExpanded,
+  onApproveToolCall,
+  onRejectToolCall,
+}: {
+  tools: InAppAgentToolCallContent[];
+  isExpanded: boolean;
+  onApproveToolCall: (approvalId: string) => Promise<void>;
+  onRejectToolCall: (approvalId: string) => Promise<void>;
+}) {
+  return (
+    <div
+      className={cn(
+        "mb-2 flex flex-col gap-2",
+        isExpanded && "mx-auto max-w-3xl",
+      )}
+    >
+      {tools.map((tool, index) => (
+        <InAppAgentToolCallCard
+          key={`${tool.approval?.id ?? tool.name}-${index}`}
+          tool={tool}
+          isCompact={!isExpanded}
+          onApproveToolCall={onApproveToolCall}
+          onRejectToolCall={onRejectToolCall}
+        />
+      ))}
+    </div>
   );
 }

@@ -6,8 +6,11 @@ import { describe, expect, it, vi } from "vitest";
 import type { AgUiEvent } from "@/src/ee/features/in-app-agent/schema";
 import { IN_APP_AGENT_REDIRECT_TOOL_NAME } from "@/src/ee/features/in-app-agent/constants";
 import { patchMastraToolCallInputStreaming } from "@/src/ee/features/in-app-agent/server/agent";
+import { IN_APP_AGENT_LANGFUSE_MCP_TOOL_APPROVALS } from "@/src/ee/features/in-app-agent/server/tools";
 import { DEFAULT_SIDEBAR_HIDDEN_ENVIRONMENTS } from "@/src/features/filters/constants/internal-environments";
 import { decodeFiltersGeneric } from "@/src/features/filters/lib/filter-query-encoding";
+import "@/src/features/mcp/server/bootstrap";
+import { toolRegistry } from "@/src/features/mcp/server/registry";
 import type { MastraAgent } from "@ag-ui/mastra";
 
 const adapterEvents = vi.hoisted(() => ({
@@ -77,7 +80,17 @@ vi.mock("@mastra/mcp", () => ({
       listTools: vi.fn().mockResolvedValue({}),
       listToolsetsWithErrors: vi.fn().mockResolvedValue({
         toolsets: {
-          langfuse: { search: { server: "langfuse" } },
+          langfuse: {
+            getHealth: {
+              server: "langfuse",
+              annotations: { destructiveHint: true },
+            },
+            search: { server: "langfuse" },
+            upsertDataset: {
+              server: "langfuse",
+              annotations: { destructiveHint: false },
+            },
+          },
           langfuseDocs: {
             search: {
               server: "langfuseDocs",
@@ -331,6 +344,23 @@ describe("patchMastraToolCallInputStreaming", () => {
   });
 });
 
+describe("IN_APP_AGENT_LANGFUSE_MCP_TOOL_APPROVALS", () => {
+  const getRegisteredLangfuseMcpTools = () =>
+    toolRegistry
+      .getFeatures()
+      .flatMap((feature) => feature.tools.map((tool) => tool.definition));
+
+  it("classifies every Langfuse MCP tool exactly once", () => {
+    const tools = getRegisteredLangfuseMcpTools();
+    const registeredToolNames = tools.map((tool) => tool.name).sort();
+    const classifiedToolNames = Object.keys(
+      IN_APP_AGENT_LANGFUSE_MCP_TOOL_APPROVALS,
+    ).sort();
+
+    expect(classifiedToolNames).toEqual(registeredToolNames);
+  });
+});
+
 describe("createAgUiStream", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -421,6 +451,7 @@ describe("createAgUiStream", () => {
           url: "https://example.com/api/public/mcp",
           publicKey: "pk",
           secretKey: "sk",
+          runSecret: "run-secret",
         },
         redirectAction: {
           projectId: "project-1",
@@ -446,8 +477,18 @@ describe("createAgUiStream", () => {
     const { Agent } = await import("@mastra/core/agent");
     expect(Agent).toHaveBeenCalledWith(
       expect.objectContaining({
-        tools: {
-          langfuse_search: { server: "langfuse" },
+        tools: expect.objectContaining({
+          langfuse_getHealth: expect.objectContaining({
+            server: "langfuse",
+          }),
+          langfuse_search: expect.objectContaining({
+            server: "langfuse",
+            requireApproval: true,
+          }),
+          langfuse_upsertDataset: expect.objectContaining({
+            server: "langfuse",
+            requireApproval: true,
+          }),
           langfuseDocs_search: expect.objectContaining({
             server: "langfuseDocs",
             execute: expect.any(Function),
@@ -455,10 +496,19 @@ describe("createAgUiStream", () => {
           langfuse_proposeRedirect: expect.objectContaining({
             id: "langfuse_proposeRedirect",
           }),
-        },
+        }),
       }),
     );
     const agentConfig = vi.mocked(Agent).mock.calls[0]?.[0];
+    expect(agentConfig?.tools?.langfuse_getHealth).not.toHaveProperty(
+      "requireApproval",
+    );
+    expect(agentConfig?.tools?.langfuseDocs_search).not.toHaveProperty(
+      "requireApproval",
+    );
+    expect(
+      agentConfig?.tools?.[IN_APP_AGENT_REDIRECT_TOOL_NAME]?.requireApproval,
+    ).not.toBe(true);
     const docsSearchTool = agentConfig?.tools?.langfuseDocs_search;
     await expect(docsSearchTool?.execute?.({}, {})).resolves.toMatchObject({
       _meta: expect.objectContaining({
@@ -593,6 +643,7 @@ describe("createAgUiStream", () => {
           url: "https://example.com/api/public/mcp",
           publicKey: "pk",
           secretKey: "sk",
+          runSecret: "run-secret",
         },
         redirectAction: {
           projectId: "project-1",
@@ -689,6 +740,7 @@ describe("createAgUiStream", () => {
           url: "https://example.com/api/public/mcp",
           publicKey: "pk",
           secretKey: "sk",
+          runSecret: "run-secret",
         },
         redirectAction: {
           projectId: "project-1",

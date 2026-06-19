@@ -293,6 +293,16 @@ export async function getConversationMessages(params: {
   return getMessagesFromPersistedEvents(await getConversationEvents(params));
 }
 
+export async function getConversationMessagesForDisplay(params: {
+  prisma: PrismaClient;
+  projectId: string;
+  conversationId: string;
+}) {
+  return sanitizeConversationMessagesForDisplay(
+    await getConversationMessages(params),
+  );
+}
+
 export async function getConversationMessagesForReplay(params: {
   prisma: PrismaClient;
   projectId: string;
@@ -336,6 +346,12 @@ function sanitizeConversationMessagesForReplay(
   return stripAssistantRunIds(
     dropEmptyAssistantMessages(messagesWithoutOrphanToolCalls),
   );
+}
+
+function sanitizeConversationMessagesForDisplay(
+  messages: readonly AgUiMessage[],
+): readonly AgUiMessage[] {
+  return dropEmptyAssistantMessages(dropUnpairedAssistantToolCalls(messages));
 }
 
 export function shouldFlushPersistedEvent(event: AgUiEvent) {

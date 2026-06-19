@@ -222,4 +222,56 @@ describe("getDrawerMessages", () => {
 
     expect(mappedMessages[1]?.content).not.toHaveProperty("sources");
   });
+
+  it("adds pending tool approvals as approval tool groups", () => {
+    const mappedMessages = getDrawerMessages({
+      error: null,
+      isRunning: false,
+      messages: [
+        {
+          id: "user-1",
+          role: "user",
+          content: "Create a dataset",
+        },
+      ] satisfies AgUiMessage[],
+      pendingToolApprovals: [
+        {
+          id: "tool-call-1",
+          approvalRequest: {
+            type: "tool_approval_request",
+            toolCallId: "tool-call-1",
+            toolName: "langfuse_upsertDataset",
+            args: { name: "regression-examples" },
+            runId: "run-1",
+          },
+          status: "pending",
+        },
+      ],
+    });
+
+    expect(mappedMessages).toMatchObject([
+      {
+        id: "user-1",
+        content: { type: "text" },
+      },
+      {
+        id: "tool-approval-tool-call-1",
+        role: "assistant",
+        content: {
+          type: "toolGroup",
+          tools: [
+            {
+              type: "tool",
+              name: "langfuse_upsertDataset",
+              args: JSON.stringify({ name: "regression-examples" }),
+              approval: {
+                id: "tool-call-1",
+                status: "pending",
+              },
+            },
+          ],
+        },
+      },
+    ]);
+  });
 });

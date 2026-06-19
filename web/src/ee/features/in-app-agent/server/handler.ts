@@ -1,4 +1,5 @@
 import { EventType } from "@ag-ui/core";
+import { randomUUID } from "crypto";
 import { type Session } from "next-auth";
 import { getServerSession } from "next-auth";
 
@@ -13,8 +14,16 @@ import {
   type AgUiEvent,
   InAppAgentRuntimeStateSchema,
   type AgUiMessage,
+  ResumeForwardedPropsSchema,
+  type ResumeForwardedProps,
 } from "@/src/ee/features/in-app-agent/schema";
 import { createAgUiStream } from "@/src/ee/features/in-app-agent/server/agent";
+import {
+  consumeAndValidatePendingToolApproval,
+  parseInAppAgentInterruptEvent,
+  storePendingToolApproval,
+  validatePendingToolApproval,
+} from "@/src/ee/features/in-app-agent/server/human-in-the-loop";
 import {
   createRun,
   ensureOwnedConversation,
@@ -25,6 +34,7 @@ import {
   toPersistableAgentEvent,
 } from "@/src/ee/features/in-app-agent/server/persistence";
 import { getLangfuseClient } from "@/src/features/natural-language-filters/server/utils";
+import { getInAppAgentMcpRunSecretRedisKey } from "@/src/features/mcp/constants";
 import { getAuthOptions } from "@/src/server/auth";
 import { hasEntitlement } from "@/src/features/entitlements/server/hasEntitlement";
 import { getOrganizationPlanServerSide } from "@/src/features/entitlements/server/getPlan";
@@ -55,6 +65,7 @@ import {
 
 const IN_APP_AGENT_API_KEY_NOTE = "In-app agent MCP session";
 const MAX_IN_APP_AGENT_INPUT_BYTES = 1024 * 1024;
+const IN_APP_AGENT_MCP_RUN_SECRET_TTL_SECONDS = 60 * 60;
 
 export default async function handler(request: Request) {
   try {
@@ -231,6 +242,15 @@ export default async function handler(request: Request) {
       conversationId,
       userId: auth.userId,
     });
+
+    if (isResumeAgentInput(sanitizedInput)) {
+      await validatePendingToolApproval({
+        projectId,
+        conversationId: conversation.id,
+        forwardedProps: sanitizedInput.forwardedProps,
+      });
+    }
+
     const conversationMessages = await getConversationMessagesForReplay({
       prisma,
       projectId,
@@ -243,8 +263,10 @@ export default async function handler(request: Request) {
 
     return await withInAppAgentMcpApiKeyCleanup(
       projectId,
-      async (mcpApiKey, cleanupMcpApiKey) => {
+      async (mcpApiKey, runSecret, cleanupMcpApiKey) => {
         let runCreated = false;
+        let pendingToolApprovalConsumed = false;
+        let streamCreated = false;
 
         try {
           await createRun({
@@ -281,6 +303,15 @@ export default async function handler(request: Request) {
 
           await replacePersistedRunEvents();
 
+          if (isResumeAgentInput(sanitizedInput)) {
+            await consumeAndValidatePendingToolApproval({
+              projectId,
+              conversationId: conversation.id,
+              forwardedProps: sanitizedInput.forwardedProps,
+            });
+            pendingToolApprovalConsumed = true;
+          }
+
           const finishCurrentRun = (error?: {
             errorCode: string;
             errorMessage: string;
@@ -296,7 +327,17 @@ export default async function handler(request: Request) {
             input: agentInput,
             signal: request.signal,
             options: {
-              onEvent: (event) => {
+              onEvent: async (event) => {
+                const approvalRequest = parseInAppAgentInterruptEvent(event);
+
+                if (approvalRequest) {
+                  await storePendingToolApproval({
+                    projectId,
+                    conversationId: conversation.id,
+                    approvalRequest,
+                  });
+                }
+
                 const persistedEvent = toPersistableAgentEvent(event);
 
                 if (!persistedEvent) {
@@ -344,6 +385,7 @@ export default async function handler(request: Request) {
                 url: getLangfuseMcpUrl(),
                 publicKey: mcpApiKey.publicKey,
                 secretKey: mcpApiKey.secretKey,
+                runSecret,
               },
               redirectAction: {
                 projectId,
@@ -375,6 +417,7 @@ export default async function handler(request: Request) {
                   : undefined,
             },
           });
+          streamCreated = true;
 
           return new Response(stream, {
             headers: {
@@ -396,6 +439,19 @@ export default async function handler(request: Request) {
                 error instanceof Error
                   ? error.message
                   : "Agent initialization failed",
+            });
+          }
+
+          if (
+            pendingToolApprovalConsumed &&
+            !streamCreated &&
+            isResumeAgentInput(sanitizedInput)
+          ) {
+            await storePendingToolApproval({
+              projectId,
+              conversationId: conversation.id,
+              approvalRequest:
+                sanitizedInput.forwardedProps.command.resume.approvalRequest,
             });
           }
 
@@ -515,10 +571,20 @@ async function withInAppAgentMcpApiKeyCleanup<T>(
   projectId: string,
   createResponse: (
     mcpApiKey: Awaited<ReturnType<typeof createInAppAgentMcpApiKey>>,
+    runSecret: string,
     cleanupMcpApiKey: () => Promise<void>,
   ) => T | Promise<T>,
 ): Promise<T> {
+  // Each run gets a temporary in-app-agent API key plus a second per-run secret.
+  // The API key authenticates to MCP; the secret authorizes mutating MCP tools
+  // only through this server-created run path.
   const mcpApiKey = await createInAppAgentMcpApiKey(projectId);
+  const runSecret = randomUUID();
+  await redis?.setex(
+    getInAppAgentMcpRunSecretRedisKey(mcpApiKey.id),
+    IN_APP_AGENT_MCP_RUN_SECRET_TTL_SECONDS,
+    runSecret,
+  );
   let cleanupPromise: Promise<void> | undefined;
 
   const cleanupMcpApiKey = () => {
@@ -536,7 +602,7 @@ async function withInAppAgentMcpApiKeyCleanup<T>(
   };
 
   try {
-    return await createResponse(mcpApiKey, cleanupMcpApiKey);
+    return await createResponse(mcpApiKey, runSecret, cleanupMcpApiKey);
   } catch (err) {
     await cleanupMcpApiKey().catch((cleanupErr) => {
       logger.error("Failed to clean up in-app agent MCP API key", cleanupErr);
@@ -556,13 +622,62 @@ async function cleanupInAppAgentMcpApiKey(params: {
     scope: "PROJECT",
     redis,
   });
+  await redis?.del(getInAppAgentMcpRunSecretRedisKey(params.apiKeyId));
 }
 
-type SanitizedAgentInput = AgUiRunAgentInput & {
-  messages: [SanitizedUserMessage];
-};
+type SanitizedAgentInput = AgUiRunAgentInput &
+  (
+    | {
+        messages: [SanitizedUserMessage];
+        forwardedProps: Record<string, never>;
+      }
+    | {
+        messages: [];
+        forwardedProps: ResumeForwardedProps;
+      }
+  );
+
+function isResumeAgentInput(
+  input: SanitizedAgentInput,
+): input is AgUiRunAgentInput & {
+  messages: [];
+  forwardedProps: ResumeForwardedProps;
+} {
+  return "command" in input.forwardedProps;
+}
 
 function sanitizeAgentInput(input: AgUiRunAgentInput): SanitizedAgentInput {
+  const forwardedProps = input.forwardedProps;
+
+  if (
+    forwardedProps !== undefined &&
+    (forwardedProps === null ||
+      typeof forwardedProps !== "object" ||
+      Array.isArray(forwardedProps))
+  ) {
+    throw new InvalidRequestError("Invalid forwarded props");
+  }
+
+  if (forwardedProps && Object.keys(forwardedProps).length > 0) {
+    const resumeForwardedProps =
+      ResumeForwardedPropsSchema.safeParse(forwardedProps);
+
+    if (!resumeForwardedProps.success) {
+      throw new InvalidRequestError("Invalid forwarded props");
+    }
+
+    return {
+      threadId: input.threadId,
+      runId: createInAppAgentRunId(),
+      ...(input.parentRunId ? { parentRunId: input.parentRunId } : {}),
+      state: null,
+      messages: [],
+      tools: [],
+      context: input.context,
+      forwardedProps: resumeForwardedProps.data,
+    };
+  }
+
   const lastUserMessage = getLastUserMessage(input.messages);
 
   if (!lastUserMessage) {
