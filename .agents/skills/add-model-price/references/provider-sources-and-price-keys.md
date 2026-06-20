@@ -37,6 +37,20 @@ Always fetch pricing from the provider's official docs before editing.
   10% of the base input price (e.g. Gemini 2.5 Flash: $0.30/MTok input → $0.03/MTok
   cached). If a cache-read price in the file diverges from this ratio, treat it as
   suspicious and verify against the official page before correcting.
+- **gemini-2.0-flash shutdown** — The AI Studio pricing page (as of June 2026) marks
+  `gemini-2.0-flash` as "Deprecated, shut down June 1, 2026". Its pricing entries in
+  the file ($0.10/MTok input, $0.40/MTok output) remain correct for historical cost
+  tracking of traces recorded before shutdown. Do not remove the entry.
+- **gemini-3-pro-preview** — This model has a tiered pricing entry in the file
+  ($2/MTok input, $12/MTok output ≤200k; $4/MTok, $18/MTok >200k) but does not appear
+  on the current AI Studio pricing page (as of June 2026). It may have been superseded
+  by `gemini-3.1-pro-preview`, which uses the same tier values. Keep the entry
+  unchanged; verify against an official source before modifying.
+- **o4-mini matchPattern** — The `o4-mini` and `o4-mini-2025-04-16` entries use
+  `(?i)^(o4-mini)$` / `(?i)^(o4-mini-2025-04-16)$`, missing the optional `(openai\/)?`
+  prefix that other OpenAI reasoning models have (e.g. o3-mini). Because OpenAI's
+  pricing page returns HTTP 403, this cannot be verified. Do not change the pattern
+  without confirming whether `openai/o4-mini` appears in real traces.
 
 Capture:
 
